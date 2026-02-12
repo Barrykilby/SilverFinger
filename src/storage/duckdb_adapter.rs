@@ -594,7 +594,7 @@ impl Storage {
                 "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata,
                         CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR),
                         CAST(updated_at AS VARCHAR),
-                        array_distance(embedding, ?::FLOAT[{}], 'cosine') as dist
+                        array_distance(embedding, ?::FLOAT[{}]) as dist
                  FROM items
                  WHERE embedding IS NOT NULL
                  ORDER BY dist ASC
@@ -668,7 +668,7 @@ impl Storage {
         if self.hnsw_available {
             // HNSW indexed search using array_distance (cosine distance: 0=identical, 2=opposite)
             let sql = format!(
-                "SELECT id, array_distance(embedding, ?::FLOAT[{}], 'cosine') as dist
+                "SELECT id, array_distance(embedding, ?::FLOAT[{}]) as dist
                  FROM items
                  WHERE embedding IS NOT NULL
                  ORDER BY dist ASC
