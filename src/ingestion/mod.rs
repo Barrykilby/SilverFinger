@@ -2,6 +2,8 @@
 
 pub mod cards;
 pub mod extract;
+#[cfg(feature = "ner")]
+pub mod ner;
 mod segment;
 
 pub use cards::*;

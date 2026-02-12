@@ -14,30 +14,51 @@ use std::sync::{Arc, Mutex};
 use super::migrations::run_migrations;
 use super::schema::*;
 
+use crate::config::PerformanceConfig;
 use crate::shared::is_stop_word;
 
 /// Thread-safe DuckDB storage
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
+    hnsw_available: bool,
+    fts_available: bool,
 }
 
 impl Storage {
     /// Open or create a database at the given path
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(path, &PerformanceConfig::default())
+    }
+
+    /// Open or create a database with custom performance config
+    pub fn open_with_config(path: impl AsRef<Path>, perf: &PerformanceConfig) -> Result<Self> {
         let conn = Connection::open(path.as_ref())
             .context("Failed to open database")?;
 
-        // Cap DuckDB's memory usage. Default is 80% of system RAM (~75GB on this machine)
-        // which causes OOM when array_cosine_similarity triggers full-table scans.
-        // Also limit threads to prevent DuckDB spawning many internal worker threads.
-        conn.execute_batch("SET memory_limit = '8GB'; SET threads = 4")
-            .context("Failed to set memory/thread limits")?;
+        let memory_limit = perf.memory_limit_string();
+        let threads = perf.thread_count();
+        tracing::info!(
+            "DuckDB: memory_limit = {}, threads = {}",
+            memory_limit,
+            threads
+        );
+        conn.execute_batch(&format!(
+            "SET memory_limit = '{}'; SET threads = {}",
+            memory_limit, threads
+        ))
+        .context("Failed to set memory/thread limits")?;
 
-        // Run migrations
-        run_migrations(&conn)?;
+        // Try to load extensions
+        let hnsw_available = load_vss_extension(&conn);
+        let fts_available = load_fts_extension(&conn);
+
+        // Run migrations (may create HNSW/FTS indexes if extensions available)
+        run_migrations(&conn, hnsw_available, fts_available)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            hnsw_available,
+            fts_available,
         })
     }
 
@@ -46,11 +67,26 @@ impl Storage {
         let conn = Connection::open_in_memory()
             .context("Failed to open in-memory database")?;
 
-        run_migrations(&conn)?;
+        let hnsw_available = load_vss_extension(&conn);
+        let fts_available = load_fts_extension(&conn);
+
+        run_migrations(&conn, hnsw_available, fts_available)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            hnsw_available,
+            fts_available,
         })
+    }
+
+    /// Whether HNSW vector search is available
+    pub fn has_hnsw(&self) -> bool {
+        self.hnsw_available
+    }
+
+    /// Whether FTS (BM25) search is available
+    pub fn has_fts(&self) -> bool {
+        self.fts_available
     }
 
     /// Get a reference to the underlying connection (for schema changes)
@@ -372,7 +408,10 @@ impl Storage {
 
     // ==================== Search ====================
 
-    /// Search items by content (multi-word LIKE search with OR logic)
+    /// Search items by content.
+    ///
+    /// When FTS is available, uses BM25 scoring for relevance-ranked results.
+    /// Falls back to multi-word LIKE search with OR logic.
     pub fn search_items_keyword(
         &self,
         query: &str,
@@ -380,71 +419,125 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<Item>> {
         let conn = self.conn.lock().unwrap();
-
-        // Extract meaningful words (length >= 2, alphanumeric only)
-        let words: Vec<String> = query
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() >= 2)
-            .filter(|w| !is_stop_word(w))
-            .map(|w| w.to_string())
-            .collect();
-
-        if words.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Build parameterized OR conditions for each word
-        let conditions: Vec<&str> = words
-            .iter()
-            .map(|_| "LOWER(content) LIKE '%' || LOWER(?) || '%'")
-            .collect();
-        let where_clause = conditions.join(" OR ");
-
         let limit_i64 = limit as i64;
 
-        let sql = if collection.is_some() {
-            format!(
-                "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata, CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR), CAST(updated_at AS VARCHAR)
-                 FROM items
-                 WHERE collection = ? AND ({})
-                 ORDER BY updated_at DESC
-                 LIMIT ?",
-                where_clause
-            )
-        } else {
-            format!(
-                "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata, CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR), CAST(updated_at AS VARCHAR)
-                 FROM items
-                 WHERE {}
-                 ORDER BY updated_at DESC
-                 LIMIT ?",
-                where_clause
-            )
-        };
+        if self.fts_available {
+            // FTS path: use BM25 scoring for relevance-ranked results.
+            // Falls back to LIKE search if FTS query fails (e.g. stale index).
+            let fts_result: Result<Vec<Item>> = (|| {
+                let sql = if collection.is_some() {
+                    "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata, CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR), CAST(updated_at AS VARCHAR)
+                     FROM items
+                     WHERE collection = ? AND fts_main_items.match_bm25(id, ?) IS NOT NULL
+                     ORDER BY fts_main_items.match_bm25(id, ?) DESC
+                     LIMIT ?".to_string()
+                } else {
+                    "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata, CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR), CAST(updated_at AS VARCHAR)
+                     FROM items
+                     WHERE fts_main_items.match_bm25(id, ?) IS NOT NULL
+                     ORDER BY fts_main_items.match_bm25(id, ?) DESC
+                     LIMIT ?".to_string()
+                };
 
-        let mut stmt = conn
-            .prepare(&sql)
-            .context("Failed to prepare search query")?;
+                let mut stmt = conn.prepare(&sql)?;
 
-        // Build parameter list: [collection?] + words + [limit]
-        let mut params: Vec<&dyn duckdb::ToSql> = Vec::new();
-        if let Some(coll) = &collection {
-            params.push(coll as &dyn duckdb::ToSql);
+                let query_str = query.to_string();
+                let mut params: Vec<&dyn duckdb::ToSql> = Vec::new();
+                if let Some(coll) = &collection {
+                    params.push(coll as &dyn duckdb::ToSql);
+                }
+                // BM25 match_bm25 is referenced twice (WHERE + ORDER BY), bind query twice
+                params.push(&query_str as &dyn duckdb::ToSql);
+                params.push(&query_str as &dyn duckdb::ToSql);
+                params.push(&limit_i64 as &dyn duckdb::ToSql);
+
+                let mut rows = stmt.query(params.as_slice())?;
+
+                let mut items = Vec::new();
+                while let Some(row) = rows.next()? {
+                    items.push(row_to_item(row)?);
+                }
+                Ok(items)
+            })();
+
+            match fts_result {
+                Ok(items) if !items.is_empty() => return Ok(items),
+                Ok(_) => {
+                    // FTS returned empty -- index may be stale, fall through to LIKE
+                    tracing::debug!("FTS returned no results, falling back to LIKE search");
+                }
+                Err(e) => {
+                    tracing::debug!("FTS query failed, falling back to LIKE search: {}", e);
+                }
+            }
         }
-        for w in &words {
-            params.push(w as &dyn duckdb::ToSql);
+
+        {
+            // Fallback: multi-word LIKE search with OR logic
+
+            // Extract meaningful words (length >= 2, alphanumeric only)
+            let words: Vec<String> = query
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 2)
+                .filter(|w| !is_stop_word(w))
+                .map(|w| w.to_string())
+                .collect();
+
+            if words.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // Build parameterized OR conditions for each word
+            let conditions: Vec<&str> = words
+                .iter()
+                .map(|_| "LOWER(content) LIKE '%' || LOWER(?) || '%'")
+                .collect();
+            let where_clause = conditions.join(" OR ");
+
+            let sql = if collection.is_some() {
+                format!(
+                    "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata, CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR), CAST(updated_at AS VARCHAR)
+                     FROM items
+                     WHERE collection = ? AND ({})
+                     ORDER BY updated_at DESC
+                     LIMIT ?",
+                    where_clause
+                )
+            } else {
+                format!(
+                    "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata, CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR), CAST(updated_at AS VARCHAR)
+                     FROM items
+                     WHERE {}
+                     ORDER BY updated_at DESC
+                     LIMIT ?",
+                    where_clause
+                )
+            };
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .context("Failed to prepare search query")?;
+
+            // Build parameter list: [collection?] + words + [limit]
+            let mut params: Vec<&dyn duckdb::ToSql> = Vec::new();
+            if let Some(coll) = &collection {
+                params.push(coll as &dyn duckdb::ToSql);
+            }
+            for w in &words {
+                params.push(w as &dyn duckdb::ToSql);
+            }
+            params.push(&limit_i64 as &dyn duckdb::ToSql);
+
+            let mut rows = stmt.query(params.as_slice()).context("Failed to execute search")?;
+
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(row_to_item(row)?);
+            }
+
+            Ok(items)
         }
-        params.push(&limit_i64 as &dyn duckdb::ToSql);
-
-        let mut rows = stmt.query(params.as_slice()).context("Failed to execute search")?;
-
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            items.push(row_to_item(row)?);
-        }
-
-        Ok(items)
     }
 
     /// Get all item embeddings for vector search, optionally scoped to a collection
@@ -484,7 +577,8 @@ impl Storage {
     /// Find similar items using DuckDB-side cosine similarity.
     /// Returns items with similarity >= threshold, ordered by similarity descending.
     ///
-    /// Uses `array_cosine_similarity()` in SQL so embeddings never leave the database.
+    /// When HNSW is available, uses `array_distance` with cosine metric for
+    /// O(log n) indexed search. Falls back to brute-force `array_cosine_similarity`.
     pub fn find_similar_items(
         &self,
         embedding: &[f32],
@@ -494,39 +588,74 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let embedding_json = serde_json::to_string(embedding)?;
 
-        let sql = format!(
-            "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata,
-                    CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR),
-                    CAST(updated_at AS VARCHAR),
-                    array_cosine_similarity(embedding, ?::FLOAT[{}]) as sim
-             FROM items
-             WHERE embedding IS NOT NULL
-             ORDER BY sim DESC
-             LIMIT ?",
-            embedding.len()
-        );
+        if self.hnsw_available {
+            // HNSW indexed search using array_distance (cosine distance: 0=identical, 2=opposite)
+            let sql = format!(
+                "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata,
+                        CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR),
+                        CAST(updated_at AS VARCHAR),
+                        array_distance(embedding, ?::FLOAT[{}], 'cosine') as dist
+                 FROM items
+                 WHERE embedding IS NOT NULL
+                 ORDER BY dist ASC
+                 LIMIT ?",
+                embedding.len()
+            );
 
-        let mut stmt = conn.prepare(&sql).context("Failed to prepare similarity query")?;
-        let mut rows = stmt
-            .query(params![embedding_json, limit as i64])
-            .context("Failed to execute similarity query")?;
+            let mut stmt = conn.prepare(&sql).context("Failed to prepare similarity query")?;
+            let mut rows = stmt
+                .query(params![embedding_json, limit as i64])
+                .context("Failed to execute similarity query")?;
 
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            let sim: f64 = row.get(8)?;
-            let sim = sim as f32;
-            if sim < threshold {
-                break; // Results are ordered by sim DESC, so we can stop early
+            let mut results = Vec::new();
+            while let Some(row) = rows.next()? {
+                let dist: f64 = row.get(8)?;
+                let sim = 1.0 - dist as f32;
+                if sim < threshold {
+                    break;
+                }
+                let item = row_to_item(row)?;
+                results.push((item, sim));
             }
-            let item = row_to_item(row)?;
-            results.push((item, sim));
-        }
+            Ok(results)
+        } else {
+            // Brute-force fallback using array_cosine_similarity
+            let sql = format!(
+                "SELECT id, content, CAST(embedding AS VARCHAR), collection, metadata,
+                        CAST(tags AS VARCHAR), CAST(created_at AS VARCHAR),
+                        CAST(updated_at AS VARCHAR),
+                        array_cosine_similarity(embedding, ?::FLOAT[{}]) as sim
+                 FROM items
+                 WHERE embedding IS NOT NULL
+                 ORDER BY sim DESC
+                 LIMIT ?",
+                embedding.len()
+            );
 
-        Ok(results)
+            let mut stmt = conn.prepare(&sql).context("Failed to prepare similarity query")?;
+            let mut rows = stmt
+                .query(params![embedding_json, limit as i64])
+                .context("Failed to execute similarity query")?;
+
+            let mut results = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sim: f64 = row.get(8)?;
+                let sim = sim as f32;
+                if sim < threshold {
+                    break; // Results are ordered by sim DESC, so we can stop early
+                }
+                let item = row_to_item(row)?;
+                results.push((item, sim));
+            }
+            Ok(results)
+        }
     }
 
     /// Find similar item IDs using DuckDB-side cosine similarity.
     /// Lighter than find_similar_items - returns only IDs and scores.
+    ///
+    /// When HNSW is available, uses `array_distance` with cosine metric for
+    /// O(log n) indexed search. Falls back to brute-force `array_cosine_similarity`.
     pub fn find_similar_ids(
         &self,
         embedding: &[f32],
@@ -536,30 +665,55 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let embedding_json = serde_json::to_string(embedding)?;
 
-        let sql = format!(
-            "SELECT id, array_cosine_similarity(embedding, ?::FLOAT[{}]) as sim
-             FROM items
-             WHERE embedding IS NOT NULL
-             ORDER BY sim DESC
-             LIMIT ?",
-            embedding.len()
-        );
+        if self.hnsw_available {
+            // HNSW indexed search using array_distance (cosine distance: 0=identical, 2=opposite)
+            let sql = format!(
+                "SELECT id, array_distance(embedding, ?::FLOAT[{}], 'cosine') as dist
+                 FROM items
+                 WHERE embedding IS NOT NULL
+                 ORDER BY dist ASC
+                 LIMIT ?",
+                embedding.len()
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params![embedding_json, limit as i64])?;
 
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![embedding_json, limit as i64])?;
-
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let sim: f64 = row.get(1)?;
-            let sim = sim as f32;
-            if sim < threshold {
-                break;
+            let mut results = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let dist: f64 = row.get(1)?;
+                let sim = 1.0 - dist as f32;
+                if sim < threshold {
+                    break;
+                }
+                results.push((id, sim));
             }
-            results.push((id, sim));
-        }
+            Ok(results)
+        } else {
+            // Brute-force fallback using array_cosine_similarity
+            let sql = format!(
+                "SELECT id, array_cosine_similarity(embedding, ?::FLOAT[{}]) as sim
+                 FROM items
+                 WHERE embedding IS NOT NULL
+                 ORDER BY sim DESC
+                 LIMIT ?",
+                embedding.len()
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params![embedding_json, limit as i64])?;
 
-        Ok(results)
+            let mut results = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let sim: f64 = row.get(1)?;
+                let sim = sim as f32;
+                if sim < threshold {
+                    break;
+                }
+                results.push((id, sim));
+            }
+            Ok(results)
+        }
     }
 
     // ==================== Item Links ====================
@@ -1454,6 +1608,25 @@ impl Storage {
 
     // ==================== Statistics ====================
 
+    /// Rebuild HNSW and FTS indexes. Useful after bulk imports.
+    pub fn rebuild_indexes(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if self.hnsw_available {
+            tracing::info!("Rebuilding HNSW index...");
+            let _ = conn.execute_batch("DROP INDEX IF EXISTS idx_items_hnsw");
+            conn.execute_batch(
+                "CREATE INDEX idx_items_hnsw ON items USING HNSW (embedding) WITH (metric = 'cosine');"
+            ).context("Failed to rebuild HNSW index")?;
+        }
+        if self.fts_available {
+            tracing::info!("Rebuilding FTS index...");
+            let _ = conn.execute_batch("PRAGMA drop_fts_index('items')");
+            conn.execute_batch("PRAGMA create_fts_index('items', 'id', 'content');")
+                .context("Failed to rebuild FTS index")?;
+        }
+        Ok(())
+    }
+
     /// Get storage statistics
     pub fn get_stats(&self) -> Result<Stats> {
         let conn = self.conn.lock().unwrap();
@@ -1607,6 +1780,36 @@ fn parse_embedding(s: &str) -> Option<Vec<f32>> {
 #[allow(dead_code)]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     crate::shared::cosine_similarity(a, b)
+}
+
+/// Try to load the DuckDB VSS extension for HNSW vector search.
+/// Returns true if successful, false if extension not available.
+fn load_vss_extension(conn: &Connection) -> bool {
+    match conn.execute_batch("INSTALL vss; LOAD vss; SET hnsw_enable_experimental_persistence = true;") {
+        Ok(()) => {
+            tracing::info!("DuckDB VSS extension loaded (HNSW available)");
+            true
+        }
+        Err(e) => {
+            tracing::info!("DuckDB VSS extension not available (brute-force search): {}", e);
+            false
+        }
+    }
+}
+
+/// Try to load the DuckDB FTS extension for full-text search.
+/// Returns true if successful, false if extension not available.
+fn load_fts_extension(conn: &Connection) -> bool {
+    match conn.execute_batch("INSTALL fts; LOAD fts;") {
+        Ok(()) => {
+            tracing::info!("DuckDB FTS extension loaded (BM25 available)");
+            true
+        }
+        Err(e) => {
+            tracing::info!("DuckDB FTS extension not available (LIKE search): {}", e);
+            false
+        }
+    }
 }
 
 #[cfg(test)]

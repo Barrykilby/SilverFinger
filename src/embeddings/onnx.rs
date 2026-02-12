@@ -1,6 +1,7 @@
 //! ONNX Runtime embedding model wrapper
 
 use anyhow::{Context, Result};
+use ort::execution_providers::{CUDAExecutionProvider, ExecutionProvider};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
@@ -31,8 +32,14 @@ fn resolve_tokenizer_path(models_dir: &Path, model_name: &str) -> std::path::Pat
 fn model_dimension(model_name: &str) -> usize {
     match model_name {
         "bge-base-en-v1.5" => 768,
+        "nomic-embed-text-v1.5" => 768,
         _ => 384, // all-MiniLM-L6-v2, bge-small-en-v1.5, etc.
     }
+}
+
+/// Whether a model supports Matryoshka (variable-dimension) embeddings
+fn supports_matryoshka(model_name: &str) -> bool {
+    matches!(model_name, "nomic-embed-text-v1.5")
 }
 
 use super::cache::EmbeddingCache;
@@ -72,13 +79,27 @@ impl EmbeddingModel {
     ) -> Result<Self> {
         tracing::info!("Loading ONNX model from {:?}", model_path.as_ref());
 
-        // Initialize ONNX Runtime session
-        let session = Session::builder()
-            .context("Failed to create session builder")?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .context("Failed to set optimization level")?
-            .commit_from_file(model_path.as_ref())
-            .context("Failed to load ONNX model")?;
+        // Initialize ONNX Runtime session - try CUDA first, fall back to CPU
+        let cuda = CUDAExecutionProvider::default();
+        let session = if cuda.is_available().unwrap_or(false) {
+            tracing::info!("CUDA execution provider available, using GPU acceleration");
+            Session::builder()
+                .context("Failed to create session builder")?
+                .with_execution_providers([cuda.build()])
+                .context("Failed to set CUDA execution provider")?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .context("Failed to set optimization level")?
+                .commit_from_file(model_path.as_ref())
+                .context("Failed to load ONNX model")?
+        } else {
+            tracing::info!("CUDA not available, using CPU execution provider");
+            Session::builder()
+                .context("Failed to create session builder")?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .context("Failed to set optimization level")?
+                .commit_from_file(model_path.as_ref())
+                .context("Failed to load ONNX model")?
+        };
 
         tracing::info!("Loading tokenizer from {:?}", tokenizer_path.as_ref());
 
@@ -118,6 +139,40 @@ impl EmbeddingModel {
 
         // Store in cache
         self.cache.insert(text.to_string(), embedding.clone());
+
+        Ok(embedding)
+    }
+
+    /// Generate embedding truncated to a target dimension (Matryoshka).
+    ///
+    /// Only works with models that support Matryoshka embeddings (e.g. nomic-embed-text-v1.5).
+    /// The embedding is generated at full dimension, then truncated and re-normalized.
+    /// Common target dimensions: 64, 128, 256, 384, 512, 768.
+    pub fn embed_with_dim(&self, text: &str, target_dim: usize) -> Result<Vec<f32>> {
+        if !supports_matryoshka(&self.model_name) {
+            anyhow::bail!(
+                "Model '{}' does not support Matryoshka embeddings; use embed() instead",
+                self.model_name
+            );
+        }
+        if target_dim > self.embedding_dim {
+            anyhow::bail!(
+                "Target dimension {} exceeds model dimension {}",
+                target_dim,
+                self.embedding_dim
+            );
+        }
+
+        let mut embedding = self.embed(text)?;
+        embedding.truncate(target_dim);
+
+        // Re-normalize after truncation
+        let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for val in embedding.iter_mut() {
+                *val /= norm;
+            }
+        }
 
         Ok(embedding)
     }

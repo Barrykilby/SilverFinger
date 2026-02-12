@@ -15,6 +15,10 @@ pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub http: HttpConfig,
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+    #[serde(default)]
+    pub ner: NERConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +86,109 @@ fn default_request_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerformanceConfig {
+    /// Fraction of available RAM to allocate to DuckDB (0.0-1.0)
+    #[serde(default = "default_duckdb_memory_fraction")]
+    pub duckdb_memory_fraction: f32,
+    /// Number of DuckDB worker threads (0 = auto-detect CPU count)
+    #[serde(default)]
+    pub duckdb_threads: usize,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            duckdb_memory_fraction: default_duckdb_memory_fraction(),
+            duckdb_threads: 0, // auto-detect
+        }
+    }
+}
+
+fn default_duckdb_memory_fraction() -> f32 {
+    0.6
+}
+
+impl PerformanceConfig {
+    /// Calculate the DuckDB memory limit string based on available system RAM.
+    /// Reads /proc/meminfo on Linux; falls back to 8GB on other platforms.
+    pub fn memory_limit_string(&self) -> String {
+        let available_mb = detect_available_memory_mb();
+        let limit_mb = (available_mb as f32 * self.duckdb_memory_fraction) as u64;
+        // Clamp: at least 512MB, at most 256GB
+        let limit_mb = limit_mb.clamp(512, 256 * 1024);
+        if limit_mb >= 1024 {
+            format!("{}GB", limit_mb / 1024)
+        } else {
+            format!("{}MB", limit_mb)
+        }
+    }
+
+    /// Get the thread count: auto-detect if 0, otherwise use configured value.
+    pub fn thread_count(&self) -> usize {
+        if self.duckdb_threads == 0 {
+            // Use all available CPUs but cap at 32 to avoid DuckDB overhead
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(32))
+                .unwrap_or(4)
+        } else {
+            self.duckdb_threads
+        }
+    }
+}
+
+/// Detect available system memory in MB by reading /proc/meminfo (Linux).
+/// Falls back to a conservative 16GB estimate on non-Linux platforms.
+fn detect_available_memory_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+            for line in content.lines() {
+                if line.starts_with("MemAvailable:") || line.starts_with("MemTotal:") {
+                    // Format: "MemAvailable:   12345678 kB"
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        if let Ok(kb) = parts[1].parse::<u64>() {
+                            return kb / 1024;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for non-Linux or if /proc/meminfo is unavailable
+    16 * 1024 // 16GB conservative default
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NERConfig {
+    /// Whether NER extraction is enabled on item insert
+    #[serde(default)]
+    pub enabled: bool,
+    /// Minimum confidence score for extracted entities (0.0-1.0)
+    #[serde(default = "default_ner_confidence")]
+    pub confidence_threshold: f32,
+    /// Entity labels per collection. Key = collection name, value = label list.
+    /// If a collection is not listed, default labels are used.
+    #[serde(default)]
+    pub labels_per_collection: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Default for NERConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            confidence_threshold: default_ner_confidence(),
+            labels_per_collection: std::collections::HashMap::new(),
+        }
+    }
+}
+
+fn default_ner_confidence() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
     pub vector_weight: f32,
     pub keyword_weight: f32,
@@ -104,6 +211,8 @@ impl Default for Config {
             },
             daemon: DaemonConfig::default(),
             http: HttpConfig::default(),
+            performance: PerformanceConfig::default(),
+            ner: NERConfig::default(),
         }
     }
 }

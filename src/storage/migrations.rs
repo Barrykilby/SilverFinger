@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use duckdb::Connection;
 
-pub fn run_migrations(conn: &Connection) -> Result<()> {
+pub fn run_migrations(conn: &Connection, hnsw_available: bool, fts_available: bool) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS migrations (
             id INTEGER PRIMARY KEY,
@@ -26,10 +26,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
 
     let migrations: Vec<(i32, &str, &str)> = vec![
         (1, "initial_schema", MIGRATION_001_INITIAL),
+        (2, "hnsw_fts_indexes", ""), // SQL is conditional, handled below
+        (3, "user_interactions", MIGRATION_003_USER_INTERACTIONS),
     ];
 
-    for (id, name, sql) in migrations {
-        if !applied.contains(&id) {
+    for (id, name, sql) in &migrations {
+        if !applied.contains(id) && !sql.is_empty() {
             tracing::info!("Applying migration {}: {}", id, name);
             conn.execute_batch(sql)
                 .with_context(|| format!("Failed to apply migration {}: {}", id, name))?;
@@ -40,6 +42,31 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             )
             .context("Failed to record migration")?;
         }
+    }
+
+    // Migration 2: conditionally create HNSW and FTS indexes
+    if !applied.contains(&2) && (hnsw_available || fts_available) {
+        if hnsw_available {
+            tracing::info!("Creating HNSW index on items.embedding...");
+            if let Err(e) = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_items_hnsw ON items USING HNSW (embedding) WITH (metric = 'cosine');"
+            ) {
+                tracing::warn!("Failed to create HNSW index: {}", e);
+            }
+        }
+        if fts_available {
+            tracing::info!("Creating FTS index on items.content...");
+            if let Err(e) = conn.execute_batch(
+                "PRAGMA create_fts_index('items', 'id', 'content');"
+            ) {
+                tracing::warn!("Failed to create FTS index: {}", e);
+            }
+        }
+        conn.execute(
+            "INSERT INTO migrations (id, name) VALUES (?, ?)",
+            duckdb::params![2, "hnsw_fts_indexes"],
+        )
+        .context("Failed to record migration 2")?;
     }
 
     Ok(())
@@ -129,4 +156,18 @@ CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(entity_type);
 CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name);
 CREATE INDEX IF NOT EXISTS idx_item_entities_item ON item_entities(item_id);
 CREATE INDEX IF NOT EXISTS idx_item_entities_entity ON item_entities(entity_id);
+"#;
+
+const MIGRATION_003_USER_INTERACTIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS user_interactions (
+    user_id VARCHAR NOT NULL,
+    item_id VARCHAR NOT NULL,
+    interaction_type VARCHAR NOT NULL,
+    rating FLOAT,
+    timestamp TIMESTAMPTZ DEFAULT now(),
+    PRIMARY KEY (user_id, item_id, interaction_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_interactions_user ON user_interactions(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_interactions_item ON user_interactions(item_id);
 "#;

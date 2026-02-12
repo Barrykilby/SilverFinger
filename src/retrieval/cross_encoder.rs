@@ -4,6 +4,7 @@
 //! relevance assessment than bi-encoder cosine similarity.
 
 use anyhow::{Context, Result};
+use ort::execution_providers::{CUDAExecutionProvider, ExecutionProvider};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
@@ -21,12 +22,27 @@ impl CrossEncoder {
     pub fn load(model_path: impl AsRef<Path>, tokenizer_path: impl AsRef<Path>) -> Result<Self> {
         tracing::info!("Loading cross-encoder from {:?}", model_path.as_ref());
 
-        let session = Session::builder()
-            .context("Failed to create session builder")?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .context("Failed to set optimization level")?
-            .commit_from_file(model_path.as_ref())
-            .context("Failed to load cross-encoder ONNX model")?;
+        // Try CUDA execution provider first, fall back to CPU
+        let cuda = CUDAExecutionProvider::default();
+        let session = if cuda.is_available().unwrap_or(false) {
+            tracing::info!("Cross-encoder: using CUDA execution provider");
+            Session::builder()
+                .context("Failed to create session builder")?
+                .with_execution_providers([cuda.build()])
+                .context("Failed to set CUDA execution provider")?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .context("Failed to set optimization level")?
+                .commit_from_file(model_path.as_ref())
+                .context("Failed to load cross-encoder ONNX model")?
+        } else {
+            tracing::info!("Cross-encoder: using CPU execution provider");
+            Session::builder()
+                .context("Failed to create session builder")?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .context("Failed to set optimization level")?
+                .commit_from_file(model_path.as_ref())
+                .context("Failed to load cross-encoder ONNX model")?
+        };
 
         tracing::info!("Cross-encoder loaded: {:?}", model_path.as_ref());
 

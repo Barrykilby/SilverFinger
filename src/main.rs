@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::{fmt, EnvFilter};
 
+mod classification;
 mod client;
 mod commands;
 mod config;
@@ -9,6 +10,7 @@ mod daemon;
 mod embeddings;
 mod http;
 mod ingestion;
+mod recommendations;
 mod retrieval;
 mod shared;
 mod storage;
@@ -78,6 +80,9 @@ enum Commands {
         #[arg(long, default_value = "10")]
         max_neighbors: usize,
     },
+
+    /// Rebuild HNSW and FTS indexes
+    RebuildIndex,
 
     /// Prune stale items
     Prune {
@@ -177,6 +182,15 @@ async fn main() -> Result<()> {
         Commands::ReEmbed { model } => commands::reembed::run(model).await,
         Commands::RebuildLinks { threshold, max_neighbors } => {
             commands::rebuild_links::run(threshold, max_neighbors).await
+        }
+        Commands::RebuildIndex => {
+            let config = config::Config::load()?;
+            config.ensure_dirs()?;
+            let storage = storage::Storage::open_with_config(&config.db_path, &config.performance)?;
+            println!("Rebuilding indexes...");
+            storage.rebuild_indexes()?;
+            println!("Done.");
+            Ok(())
         }
         Commands::Prune { execute, min_age_days } => {
             commands::prune::run(execute, None, None, min_age_days).await
