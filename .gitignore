@@ -1,0 +1,23 @@
+# Build artifacts
+target/
+
+# Database files
+*.db
+*.db.wal
+
+# ONNX model files (large binaries)
+models/*.onnx
+models/**/*.onnx
+
+# Data directory (runtime data, benchmarks)
+data/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

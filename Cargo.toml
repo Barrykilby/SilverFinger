@@ -1,0 +1,59 @@
+[package]
+name = "silver-finger"
+version = "0.1.0"
+edition = "2021"
+description = "Local embedding and recommendation engine"
+authors = ["Barry"]
+license = "MIT"
+
+[dependencies]
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# HTTP server
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+# HTTP client
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+
+# Storage
+duckdb = { version = "1", features = ["bundled"] }
+
+# Embeddings
+ort = { version = "2.0.0-rc.11" }
+tokenizers = "0.21"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Utilities
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+ndarray = "0.16"
+regex = "1"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = "symbols"
