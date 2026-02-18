@@ -10,6 +10,7 @@ use axum::{
 };
 use tower_http::cors::CorsLayer;
 
+use crate::classification::ZeroShotClassifier;
 use crate::config::Config;
 use crate::embeddings::EmbeddingModel;
 use crate::retrieval::{CrossEncoder, HybridRetriever};
@@ -21,6 +22,7 @@ pub struct AppState {
     pub storage: Storage,
     pub model: Option<EmbeddingModel>,
     pub cross_encoder: Option<CrossEncoder>,
+    pub classifier: Option<ZeroShotClassifier>,
     pub config: Config,
     pub start_time: Instant,
 }
@@ -38,6 +40,7 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/items/{id}", get(get_item).delete(delete_item_handler))
         .route("/search", post(search))
         .route("/batch/embed", post(batch_embed))
+        .route("/classify", post(classify))
         .route("/cluster", post(trigger_cluster))
         .route("/clusters/{collection}", get(list_clusters))
         .layer(CorsLayer::permissive())
@@ -470,6 +473,58 @@ async fn batch_embed(
     .map(|embeddings| {
         Json(ApiResponse {
             data: BatchEmbedResponse { embeddings },
+        })
+    })
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+    })
+}
+
+async fn classify(
+    State(state): State<SharedState>,
+    Json(req): Json<ClassifyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.classifier.is_none() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "Classifier not loaded".to_string(),
+            }),
+        ));
+    }
+
+    let text = req.text;
+    let labels = req.labels;
+
+    // spawn_blocking moves ONNX inference off the async runtime thread pool.
+    // Clone the Arc so the closure owns it.
+    let state_clone = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        let classifier = state_clone.classifier.as_ref().unwrap();
+        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        classifier.classify(&text, &label_refs)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Classification task failed: {}", e),
+            }),
+        )
+    })?
+    .map(|scores| {
+        let classifications: Vec<ClassifyScore> = scores
+            .into_iter()
+            .map(|(label, score)| ClassifyScore { label, score })
+            .collect();
+        Json(ApiResponse {
+            data: ClassifyResponse { classifications },
         })
     })
     .map_err(|e| {

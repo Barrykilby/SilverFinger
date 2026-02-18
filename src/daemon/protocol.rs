@@ -122,6 +122,9 @@ pub mod methods {
     pub const LIST_CLUSTERS: &str = "list_clusters";
     pub const LIST_ENTITIES: &str = "list_entities";
 
+    // Classification
+    pub const CLASSIFY: &str = "classify";
+
     // Maintenance
     pub const BACKFILL: &str = "backfill";
 
@@ -307,6 +310,26 @@ pub struct ListClustersResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListEntitiesResult {
     pub entities: Vec<Entity>,
+}
+
+/// Parameters for classify
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassifyParams {
+    pub text: String,
+    pub labels: Vec<String>,
+}
+
+/// Result for classify
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassifyResult {
+    pub classifications: Vec<ClassificationScore>,
+}
+
+/// A single classification score
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassificationScore {
+    pub label: String,
+    pub score: f32,
 }
 
 /// Result for backfill

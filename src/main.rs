@@ -153,6 +153,21 @@ enum Commands {
         #[arg(long)]
         execute: bool,
     },
+
+    /// Run load test at scale (100K+ items)
+    LoadTest {
+        /// Total items to insert
+        #[arg(short = 'c', long, default_value = "100000")]
+        count: usize,
+
+        /// Queries per checkpoint
+        #[arg(short, long, default_value = "200")]
+        queries: usize,
+
+        /// Show individual query results
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 #[tokio::main]
@@ -228,5 +243,8 @@ async fn main() -> Result<()> {
         }
         Commands::Tune { param, verbose } => commands::tune::run(param, verbose).await,
         Commands::Backfill { execute } => commands::backfill::run(execute).await,
+        Commands::LoadTest { count, queries, verbose } => {
+            commands::loadtest::run(count, queries, verbose).await
+        }
     }
 }

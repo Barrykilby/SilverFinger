@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::classification::ZeroShotClassifier;
 use crate::config::Config;
 use crate::embeddings::EmbeddingModel;
 use crate::http::routes::{build_router, AppState};
@@ -31,10 +32,16 @@ pub async fn run(host: Option<String>, port: Option<u16>) -> Result<()> {
         eprintln!("Cross-encoder loaded");
     }
 
+    let classifier = ZeroShotClassifier::load_from_dir(&config.models_dir).ok();
+    if classifier.is_some() {
+        eprintln!("Zero-shot classifier loaded");
+    }
+
     let state = Arc::new(AppState {
         storage,
         model,
         cross_encoder,
+        classifier,
         config,
         start_time: Instant::now(),
     });

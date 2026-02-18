@@ -89,6 +89,13 @@ pub struct BatchEmbedRequest {
     pub texts: Vec<String>,
 }
 
+/// Classify text into labels
+#[derive(Debug, Deserialize)]
+pub struct ClassifyRequest {
+    pub text: String,
+    pub labels: Vec<String>,
+}
+
 // ==================== Response Types ====================
 
 /// Generic success response wrapper
@@ -143,6 +150,19 @@ pub struct ClusterResponse {
 #[derive(Debug, Serialize)]
 pub struct BatchEmbedResponse {
     pub embeddings: Vec<Vec<f32>>,
+}
+
+/// Classification result
+#[derive(Debug, Serialize)]
+pub struct ClassifyResponse {
+    pub classifications: Vec<ClassifyScore>,
+}
+
+/// A single classification score
+#[derive(Debug, Serialize)]
+pub struct ClassifyScore {
+    pub label: String,
+    pub score: f32,
 }
 
 /// Collection info for listing

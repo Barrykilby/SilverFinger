@@ -7,18 +7,20 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
+use crate::classification::ZeroShotClassifier;
 use crate::config::Config;
 use crate::embeddings::EmbeddingModel;
 use crate::retrieval::{CrossEncoder, HybridRetriever};
 use crate::storage::Storage;
 
 use super::protocol::{
-    error_codes, methods, BackfillParams, BackfillResult, DeleteItemParams, DeleteItemResult,
-    EmbedTextParams, EmbedTextResult, GetItemParams, GetItemResult, GetStatsResult,
-    InsertItemParams, InsertItemWithDedupParams, InsertItemWithDedupResult, ListClustersParams,
-    ListClustersResult, ListEntitiesParams, ListEntitiesResult, ListItemsParams, ListItemsResult,
-    PingResult, Request, Response, SearchParams, SearchResponse, SearchWithContextParams,
-    TriggerClusteringParams, TriggerClusteringResult,
+    error_codes, methods, BackfillParams, BackfillResult, ClassificationScore, ClassifyParams,
+    ClassifyResult, DeleteItemParams, DeleteItemResult, EmbedTextParams, EmbedTextResult,
+    GetItemParams, GetItemResult, GetStatsResult, InsertItemParams, InsertItemWithDedupParams,
+    InsertItemWithDedupResult, ListClustersParams, ListClustersResult, ListEntitiesParams,
+    ListEntitiesResult, ListItemsParams, ListItemsResult, PingResult, Request, Response,
+    SearchParams, SearchResponse, SearchWithContextParams, TriggerClusteringParams,
+    TriggerClusteringResult,
 };
 
 /// Shared daemon state
@@ -26,6 +28,7 @@ pub struct DaemonState {
     pub storage: Storage,
     pub model: Option<EmbeddingModel>,
     pub cross_encoder: Option<CrossEncoder>,
+    pub classifier: Option<ZeroShotClassifier>,
     pub config: Config,
     pub start_time: Instant,
 }
@@ -55,10 +58,19 @@ impl DaemonState {
             tracing::debug!("Cross-encoder not available - using fusion scores only");
         }
 
+        // Try to load zero-shot classifier (optional)
+        let classifier = ZeroShotClassifier::load_from_dir(&config.models_dir).ok();
+        if classifier.is_some() {
+            tracing::info!("Zero-shot classifier loaded");
+        } else {
+            tracing::debug!("Classifier not available - classify functionality disabled");
+        }
+
         Ok(Self {
             storage,
             model,
             cross_encoder,
+            classifier,
             config,
             start_time: Instant::now(),
         })
@@ -107,6 +119,9 @@ impl Handler {
             methods::TRIGGER_CLUSTERING => self.trigger_clustering(params).await,
             methods::LIST_CLUSTERS => self.list_clusters(params).await,
             methods::LIST_ENTITIES => self.list_entities(params).await,
+
+            // Classification
+            methods::CLASSIFY => self.classify(params).await,
 
             // Maintenance
             methods::BACKFILL => self.backfill(params).await,
@@ -423,6 +438,28 @@ impl Handler {
         Ok(serde_json::to_value(ListEntitiesResult { entities })?)
     }
 
+    // ==================== Classification ====================
+
+    async fn classify(&self, params: Value) -> Result<Value> {
+        let p: ClassifyParams = serde_json::from_value(params)?;
+        let state = self.state.read().await;
+
+        let classifier = state
+            .classifier
+            .as_ref()
+            .context("Classifier not loaded")?;
+
+        let labels: Vec<&str> = p.labels.iter().map(|s| s.as_str()).collect();
+        let results = classifier.classify(&p.text, &labels)?;
+
+        let classifications: Vec<ClassificationScore> = results
+            .into_iter()
+            .map(|(label, score)| ClassificationScore { label, score })
+            .collect();
+
+        Ok(serde_json::to_value(ClassifyResult { classifications })?)
+    }
+
     // ==================== Health ====================
 
     async fn ping(&self, _params: Value) -> Result<Value> {
@@ -515,6 +552,7 @@ mod tests {
             storage,
             model: None,
             cross_encoder: None,
+            classifier: None,
             config,
             start_time: Instant::now(),
         }));
@@ -539,6 +577,7 @@ mod tests {
             storage,
             model: None,
             cross_encoder: None,
+            classifier: None,
             config,
             start_time: Instant::now(),
         }));

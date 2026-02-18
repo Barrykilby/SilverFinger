@@ -5,6 +5,7 @@ pub mod benchmark;
 pub mod cluster;
 pub mod daemon;
 pub mod init;
+pub mod loadtest;
 pub mod mab;
 pub mod prune;
 pub mod query;
